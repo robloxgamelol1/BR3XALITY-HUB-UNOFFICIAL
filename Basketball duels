@@ -5,14 +5,20 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 local env = getgenv()
 
-if env.BBallUnload then env.BBallUnload() end
+if env.BBallUnload then pcall(env.BBallUnload) end
 
 local ok, input = pcall(function()
     return require(ReplicatedStorage.Iso.Input)
 end)
 if not ok then input = nil end
 
-local rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+local loaded, rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+if not loaded or not rayfield then
+    warn("Basketball Duels: failed to load the UI")
+    return
+end
 
 local autoGreen = true
 local autoSteal = true
@@ -198,8 +204,8 @@ local function readScore()
 end
 
 local function unload()
-    if conn then conn:Disconnect() end
-    if win then win:Unload() end
+    if conn then pcall(function() conn:Disconnect() end) end
+    if win then pcall(function() win:Unload() end) end
     env.BBallUnload = nil
 end
 
@@ -214,7 +220,7 @@ win = rayfield:CreateWindow({
 local shootTab = win:CreateTab({ name = "Shooting" })
 shootTab:CreateText({
     name = "Green Release",
-    text = "Hold Shoot like normal. The script lets go when your bar hits the green zone - green shots go in.",
+    text = "Hold Shoot like normal. It lets go when your bar hits the green zone - green shots go in.",
 })
 shootTab:CreateToggle({
     name = "Always Green",
@@ -234,7 +240,7 @@ shotState = shootTab:CreateText({
 
 shootTab:CreateText({
     name = "Auto Steal",
-    text = "On defense, the script taps Steal for you when the ball handler is close. It waits out the steal cooldown between taps.",
+    text = "On defense, it taps Steal for you when the ball handler is close. Waits out the steal cooldown between taps.",
 })
 shootTab:CreateToggle({
     name = "Auto Steal",
@@ -288,14 +294,14 @@ conn = RunService.RenderStepped:Connect(function()
                 local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
                 if gw > 0 and mx >= greenZone.AbsolutePosition.X + gw * greenPoint then
                     released = true
-                    input.touchUp("Shoot")
-                    setShot("Green sent")
+                    local ok = pcall(function() input.touchUp("Shoot") end)
+                    setShot(ok and "Green sent" or "Release failed")
                 end
             end
         end
     end
 
-    if autoSteal and input.verbs and input.verbs.steal then
+    if autoSteal and input.verbs and type(input.verbs.steal) == "function" then
         local now = os.clock()
         local def = onDefense()
 
@@ -346,10 +352,10 @@ conn = RunService.RenderStepped:Connect(function()
                     lastSteal = now
                     goodSince = 0
                     pendingSteal = nil
-                    input.verbs.steal()
+                    local ok = pcall(function() input.verbs.steal() end)
                     local you, cpu = readScore()
                     pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpu = cpu, you = you }
-                    setSteal("Steal tapped: " .. target)
+                    setSteal(ok and ("Steal tapped: " .. target) or "Steal failed")
                 else
                     setSteal("Waiting...")
                 end
