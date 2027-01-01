@@ -34,13 +34,13 @@ local released = false
 local meter, greenZone, mark
 
 local function setShot(text)
-    if shotState then shotState:Set(text) end
+    if shotState then pcall(function() shotState:Set(text) end) end
 end
 
 local function setSteal(text)
     if text == lastStealText then return end
     lastStealText = text
-    if stealState then stealState:Set(text) end
+    if stealState then pcall(function() stealState:Set(text) end) end
 end
 
 local function refreshMeter()
@@ -274,7 +274,7 @@ helpTab:CreateText({
     text = "Same on phone and PC. If you changed your keys in Settings, use your new Shoot and Steal keys.",
 })
 
-conn = RunService.RenderStepped:Connect(function()
+local function step()
     if not input then return end
 
     if autoGreen then
@@ -293,9 +293,13 @@ conn = RunService.RenderStepped:Connect(function()
                 local gw = greenZone.AbsoluteSize.X
                 local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
                 if gw > 0 and mx >= greenZone.AbsolutePosition.X + gw * greenPoint then
-                    released = true
                     local ok = pcall(function() input.touchUp("Shoot") end)
-                    setShot(ok and "Green sent" or "Release failed")
+                    if ok then
+                        released = true
+                        setShot("Green sent")
+                    else
+                        setShot("Release failed")
+                    end
                 end
             end
         end
@@ -362,6 +366,10 @@ conn = RunService.RenderStepped:Connect(function()
             end
         end
     end
+end
+
+conn = RunService.RenderStepped:Connect(function()
+    pcall(step)
 end)
 
 env.BBallUnload = unload
