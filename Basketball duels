@@ -46,7 +46,7 @@ end
 local autoGreen = true
 local releaseFraction = 0.5
 local autoSteal = true
-local stealRange = 3.2
+local stealRange = 3.4
 local stealCooldown = 0.8
 local lastStealAt = 0
 local lastStealNote = ""
@@ -69,6 +69,20 @@ local function LogSteal(text)
     local log = (env.MCP_BBallStealLog or "") .. text
     if #log > 140 then log = string.sub(log, -120) end
     env.MCP_BBallStealLog = log
+end
+
+local function LogTap(entry)
+    local data = env.MCP_BBallTapData
+    if type(data) ~= "table" then data = {} env.MCP_BBallTapData = data end
+    data[#data + 1] = entry
+    if #data > 30 then table.remove(data, 1) end
+end
+
+local function MarkTap(result)
+    local data = env.MCP_BBallTapData
+    if type(data) == "table" and data[#data] then
+        data[#data] = data[#data] .. " -> " .. result
+    end
 end
 
 local function SetStealStatus(text)
@@ -186,6 +200,70 @@ local function BallDistance(myPos)
     return math.sqrt(dx * dx + dz * dz)
 end
 
+local oppPrevPos, oppPrevT, oppSpeed = nil, 0, 0
+local goodSince = 0
+local defSince = 0
+
+-- Animations that mean the handler is shooting, dunking, in a move, or the ball is dead.
+-- Taps in these states have a 0 or 0.3x steal chance, so the script waits.
+local BAD_TRACK = {
+    "Shot", "Dunk", "Layup", "Floater", "Check", "Block", "Stance", "Backpedal",
+    "Shuffle", "Slide", "Steal", "Fall", "Stumble", "Rebound", "Inbound",
+    "StepBack", "Drive", "Spin", "Euro", "SideStep", "BehindBack",
+    "BetweenLegs", "DropStep", "Cross", "Shammgod", "Celebrate", "Win",
+    "Lose", "Emote", "Taunt", "Victory", "Defeat", "Dance", "Gather", "Pickup",
+}
+
+local function HandlerStateGood(tracks)
+    if not tracks or tracks == "" then return true end
+    for token in string.gmatch(tracks, "[^+]+") do
+        if not string.find(token, "Dribble", 1, true) then
+            for _, bad in ipairs(BAD_TRACK) do
+                if string.find(token, bad, 1, true) then return false end
+            end
+        end
+    end
+    return true
+end
+
+-- CPU movement speed and playing animation names (tells us if it is doing a dribble move).
+local function OpponentSnapshot(targetName)
+    local model = targetName and Workspace:FindFirstChild(targetName)
+    if not model then return "" end
+    local root = model:FindFirstChild("HumanoidRootPart")
+    local pos = root and root:IsA("BasePart") and root.Position
+    local now = os.clock()
+    if pos then
+        if oppPrevPos and now > oppPrevT then
+            local dt = now - oppPrevT
+            if dt > 0.01 and dt < 0.5 then
+                local dx, dz = pos.X - oppPrevPos.X, pos.Z - oppPrevPos.Z
+                oppSpeed = oppSpeed * 0.6 + (math.sqrt(dx * dx + dz * dz) / dt) * 0.4
+            end
+        end
+        oppPrevPos = pos
+        oppPrevT = now
+    end
+    local tracks = ""
+    local hum = model:FindFirstChild("Humanoid")
+    local anim = hum and hum:FindFirstChild("Animator")
+    if anim then
+        local ok, list = pcall(function() return anim:GetPlayingAnimationTracks() end)
+        if ok and type(list) == "table" then
+            for _, tr in ipairs(list) do
+                local ok2, playing = pcall(function() return tr.IsPlaying end)
+                if ok2 and playing and tr.Name ~= "" then
+                    local n = string.gsub(tr.Name, "M$", "")
+                    if not string.find(tracks, n, 1, true) then
+                        tracks = (tracks == "" and n) or (tracks .. "+" .. n)
+                    end
+                end
+            end
+        end
+    end
+    return tracks
+end
+
 local function ReadScores()
     local playerGui = localPlayer:FindFirstChild("PlayerGui")
     local hud = playerGui and playerGui:FindFirstChild("IsoHUD")
@@ -265,6 +343,20 @@ stealText = tab:CreateText({
     text = "Waiting for defense",
 })
 
+local helpTab = window:CreateTab({ name = "Instructions" })
+helpTab:CreateText({
+    name = "On mobile",
+    text = "1. Run the script in your executor. The Basketball Duels window opens.\n2. Offense: hold the SHOOT button and keep holding. The script lets go when the bar is in the green zone.\n3. Defense: move close to the ball handler. The script taps STEAL for you.\n4. To do it yourself, turn Always Green or Auto Steal off in the Shooting tab.",
+})
+helpTab:CreateText({
+    name = "On PC",
+    text = "1. Run the script in your executor. The Basketball Duels window opens.\n2. Offense: hold Space to shoot and keep holding. The script lets go when the bar is in the green zone.\n3. Defense: move close to the ball handler. The script taps J to steal for you.\n4. To do it yourself, turn Always Green or Auto Steal off in the Shooting tab.",
+})
+helpTab:CreateText({
+    name = "Good to know",
+    text = "The script works the same on mobile and PC. If you changed your keys in the game Settings, use your new Shoot and Steal keys.",
+})
+
 connection = RunService.RenderStepped:Connect(function()
     if not InputMod then return end
 
@@ -301,6 +393,7 @@ connection = RunService.RenderStepped:Connect(function()
     -- Auto Steal: on defense, tap Steal when the ball handler is within reach.
     if autoSteal and type(InputMod.verbs) == "table" and type(InputMod.verbs.steal) == "function" then
         local now = os.clock()
+        local defNow = IsDefense()
 
         -- Check the result of the last tap: did we get the ball without the CPU scoring?
         if pendingSteal then
@@ -310,43 +403,80 @@ connection = RunService.RenderStepped:Connect(function()
             if cpuScored then
                 env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
                 env.MCP_BBallLastSteal = "CPU scored after tap"
-                LogSteal("C")
+                MarkTap("C")
                 pendingSteal = nil
-            elseif youScored or (not IsDefense() and now >= pendingSteal.at + 0.1) then
+            elseif youScored or (not defNow and now >= pendingSteal.at + 0.1) then
                 env.MCP_BBallStealWins = (env.MCP_BBallStealWins or 0) + 1
                 env.MCP_BBallLastSteal = "Won ball from " .. pendingSteal.target
-                LogSteal("W")
+                MarkTap("W")
                 SetStealStatus("Steal won! Offense now")
                 pendingSteal = nil
             elseif now >= pendingSteal.until_ then
                 env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
                 env.MCP_BBallLastSteal = "Tap did not win the ball (" .. pendingSteal.target .. " " .. string.format("%.1f", pendingSteal.dist) .. ")"
-                LogSteal("M")
+                MarkTap("M")
                 pendingSteal = nil
             end
         end
 
-        if now - lastStealAt >= stealCooldown then
-            if IsDefense() then
-                local myPos, myAvatar = GetAvatarPosition()
-                local dist, target = nil, nil
-                if myPos then
-                    dist, target = NearestOpponent(myPos, myAvatar)
+        -- Track the ball handler (distance, speed, animations) while on defense.
+        local dist, target, ballDist, tracks
+        local inReach = false
+        if defNow then
+            local myPos, myAvatar = GetAvatarPosition()
+            if myPos then
+                dist, target = NearestOpponent(myPos, myAvatar)
+                ballDist = BallDistance(myPos)
+                if target then
+                    tracks = OpponentSnapshot(target)
                 end
-                local ballDist = myPos and BallDistance(myPos) or nil
-                local ballInReach = (ballDist ~= nil) and (ballDist <= 3.6)
-                if dist and dist <= stealRange and ballInReach then
-                    lastStealAt = now
-                    local ok = pcall(function() InputMod.verbs.steal() end)
-                    if ok then
-                        env.MCP_BBallSteals = (env.MCP_BBallSteals or 0) + 1
+            end
+            inReach = (dist ~= nil) and (dist <= stealRange) and (ballDist ~= nil) and (ballDist <= 3.8) and HandlerStateGood(tracks)
+            if not inReach then goodSince = 0 end
+        else
+            defSince = 0
+            goodSince = 0
+        end
+        if defNow and defSince == 0 then
+            defSince = now
+        end
+
+        if now - lastStealAt >= stealCooldown then
+            if defNow then
+                -- The game protects the ball for a short time when a player first gets it.
+                local settled = (now - defSince) >= 0.4
+                if inReach and settled then
+                    -- The steal chance is highest when the handler is close (within 2.9 studs),
+                    -- slow (< 3 studs/s), or the ball is in close reach. If none of that
+                    -- happens for 0.8 s, tap anyway.
+                    local close = dist <= 2.9
+                    local slow = oppSpeed < 3.5
+                    if goodSince == 0 then goodSince = now end
+                    if close or slow or (now - goodSince >= 0.8) then
+                        local reason = close and "K" or (slow and "S" or "T")
+                        if pendingSteal then
+                            env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
+                            MarkTap("M")
+                            pendingSteal = nil
+                        end
+                        lastStealAt = now
+                        goodSince = 0
+                        local ok = pcall(function() InputMod.verbs.steal() end)
+                        if ok then
+                            env.MCP_BBallSteals = (env.MCP_BBallSteals or 0) + 1
+                        end
+                        local you, cpu = ReadScores()
+                        pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpuScore = cpu, youScore = you }
+                        local tag = string.format("%s %.1f/%.1f s%.0f %s", reason, dist, ballDist or -1, oppSpeed, string.sub(tracks or "", 1, 24))
+                        if ok then LogTap(tag) end
+                        SetStealStatus(ok and ("Steal tapped: " .. target .. " " .. string.format("%.1f", dist)) or "Steal failed")
+                    else
+                        SetStealStatus("Defense: waiting for a better moment")
                     end
-                    local you, cpu = ReadScores()
-                    pendingSteal = { at = now, until_ = now + 1.5, target = target, dist = dist, cpuScore = cpu, youScore = you }
-                    if ok then LogSteal(string.format(" %.1f/%.1f ", dist, ballDist or -1)) end
-                    SetStealStatus(ok and ("Steal tapped: " .. target .. " " .. string.format("%.1f", dist)) or "Steal failed")
+                elseif inReach then
+                    SetStealStatus("Defense: ball is protected, wait")
                 else
-                    SetStealStatus("Defense: no ball handler in reach")
+                    SetStealStatus(HandlerStateGood(tracks) and "Defense: no ball handler in reach" or "Defense: waiting for a good moment")
                 end
             else
                 SetStealStatus("Waiting for defense")
@@ -359,6 +489,8 @@ env.MCP_BBallReleases = 0
 env.MCP_BBallSteals = 0
 env.MCP_BBallStealWins = 0
 env.MCP_BBallStealMisses = 0
+env.MCP_BBallStealLog = ""
+env.MCP_BBallTapData = {}
 env.MCP_BBallCleanup = Cleanup
 env.MCP_BBallAutoGreen = function(on)
     autoGreen = on and true or false
