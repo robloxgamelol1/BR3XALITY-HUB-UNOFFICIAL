@@ -1,133 +1,88 @@
--- Basketball Duels mobile UI (Sirius / Rayfield Gen2): Always Green + Auto Steal.
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
-local localPlayer = Players.LocalPlayer
+local player = Players.LocalPlayer
+local env = getgenv()
 
-local env = _G
-do
-    local ok, value = pcall(function() return getgenv() end)
-    if ok and type(value) == "table" then env = value end
-end
+if env.BBallUnload then pcall(env.BBallUnload) end
 
-if type(env.MCP_BBallCleanup) == "function" then
-    pcall(env.MCP_BBallCleanup)
-end
-
--- The game input module (same one the Shoot and Steal buttons use).
-local InputMod = nil
-do
-    local iso = ReplicatedStorage:FindFirstChild("Iso")
-    local moduleScript = iso and iso:FindFirstChild("Input")
-    if moduleScript then
-        local ok, module = pcall(require, moduleScript)
-        if ok and type(module) == "table" and type(module.touchUp) == "function" then
-            InputMod = module
-        end
+local input
+local iso = ReplicatedStorage:FindFirstChild("Iso")
+local inputScript = iso and iso:FindFirstChild("Input")
+if inputScript then
+    local ok, mod = pcall(require, inputScript)
+    if ok and type(mod) == "table" and type(mod.touchUp) == "function" then
+        input = mod
     end
 end
 
--- Premade UI library from Sirius (Rayfield Gen2).
-local Rayfield = nil
-do
-    local ok, result = pcall(function()
-        return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
-    end)
-    if ok and type(result) == "table" and type(result.CreateWindow) == "function" then
-        Rayfield = result
-    end
+local rayfield
+local ok, lib = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+if ok and type(lib) == "table" and type(lib.CreateWindow) == "function" then
+    rayfield = lib
 end
-if not Rayfield then
-    warn("[bball] UI could not load")
-    return "ui failed"
+if not rayfield then
+    warn("Basketball Duels: UI failed to load")
+    return
 end
 
 local autoGreen = true
-local releaseFraction = 0.5
+local greenPoint = 0.5
 local autoSteal = true
 local stealRange = 3.4
 local stealCooldown = 0.8
-local lastStealAt = 0
+local lastSteal = 0
 local lastStealNote = ""
-local statusText
-local stealText
-local connection
-local window
+local pendingSteal
+local shotState, stealState, conn, win
 local released = false
-local meter, green, mark
-local pendingSteal = nil
+local meter, greenZone, mark
 
-local function SetStatus(text)
-    env.MCP_BBallStatus = text
-    if statusText then
-        pcall(function() statusText:Set(text) end)
-    end
+local function setShot(text)
+    if shotState then pcall(function() shotState:Set(text) end) end
 end
 
-local function LogSteal(text)
-    local log = (env.MCP_BBallStealLog or "") .. text
-    if #log > 140 then log = string.sub(log, -120) end
-    env.MCP_BBallStealLog = log
-end
-
-local function LogTap(entry)
-    local data = env.MCP_BBallTapData
-    if type(data) ~= "table" then data = {} env.MCP_BBallTapData = data end
-    data[#data + 1] = entry
-    if #data > 30 then table.remove(data, 1) end
-end
-
-local function MarkTap(result)
-    local data = env.MCP_BBallTapData
-    if type(data) == "table" and data[#data] then
-        data[#data] = data[#data] .. " -> " .. result
-    end
-end
-
-local function SetStealStatus(text)
+local function setSteal(text)
     if text == lastStealNote then return end
     lastStealNote = text
-    env.MCP_BBallStealStatus = text
-    if stealText then
-        pcall(function() stealText:Set(text) end)
-    end
+    if stealState then pcall(function() stealState:Set(text) end) end
 end
 
-local function FindMeter()
-    local playerGui = localPlayer:FindFirstChild("PlayerGui")
-    local hud = playerGui and playerGui:FindFirstChild("IsoHUD")
+local function findMeter()
+    local gui = player:FindFirstChild("PlayerGui")
+    local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
     local world = root and root:FindFirstChild("World")
     return world and world:FindFirstChild("ShotMeter")
 end
 
-local function RefreshMeter()
-    meter = FindMeter()
-    green, mark = nil, nil
+local function refreshMeter()
+    meter = findMeter()
+    greenZone, mark = nil, nil
     if meter then
         local track = meter:FindFirstChild("Track")
         local bar = track and track:FindFirstChild("Bar")
         if bar then
-            green = bar:FindFirstChild("Green")
+            greenZone = bar:FindFirstChild("Green")
             mark = bar:FindFirstChild("Mark")
         end
     end
 end
 
-local function TouchButton(name)
-    local playerGui = localPlayer:FindFirstChild("PlayerGui")
-    local touch = playerGui and playerGui:FindFirstChild("IsoTouch")
+local function crossButton()
+    local gui = player:FindFirstChild("PlayerGui")
+    local touch = gui and gui:FindFirstChild("IsoTouch")
     local root = touch and touch:FindFirstChild("Root")
-    local dockR = root and root:FindFirstChild("DockR")
-    local buttons = dockR and dockR:FindFirstChild("Buttons")
-    return buttons and buttons:FindFirstChild(name)
+    local dock = root and root:FindFirstChild("DockR")
+    local buttons = dock and dock:FindFirstChild("Buttons")
+    return buttons and buttons:FindFirstChild("Cross")
 end
 
--- On defense the game relabels the Cross button to STEAL (Shoot to BLOCK, Drive to SLIDE).
--- On keyboard, the game shows the Defense hint frame instead.
-local function IsDefense()
-    local cross = TouchButton("Cross")
+local function onDefense()
+    local cross = crossButton()
     if cross then
         for _, d in ipairs(cross:GetDescendants()) do
             if d:IsA("TextLabel") then
@@ -137,75 +92,68 @@ local function IsDefense()
             end
         end
     end
-    local playerGui = localPlayer:FindFirstChild("PlayerGui")
-    local hud = playerGui and playerGui:FindFirstChild("IsoHUD")
+    local gui = player:FindFirstChild("PlayerGui")
+    local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
     local controls = root and root:FindFirstChild("Controls")
     local def = controls and controls:FindFirstChild("Defense")
-    if def then return def.Visible == true end
-    return false
+    return def ~= nil and def.Visible == true
 end
 
--- In a match the game keeps your normal character parked at the waiting spot and
--- plays the match with a copy named "<YourName>_Court". Use that one if it exists.
-local function GetAvatar()
-    local rig = Workspace:FindFirstChild(localPlayer.Name .. "_Court")
+local function getAvatar()
+    local rig = Workspace:FindFirstChild(player.Name .. "_Court")
     if rig and rig:FindFirstChild("HumanoidRootPart") then
         return rig
     end
-    local character = localPlayer.Character
-    if character and character:FindFirstChild("HumanoidRootPart") then
-        return character
+    local char = player.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        return char
     end
-    return nil
 end
 
-local function GetAvatarPosition()
-    local avatar = GetAvatar()
+local function getPosition()
+    local avatar = getAvatar()
     local root = avatar and avatar:FindFirstChild("HumanoidRootPart")
     if root and root:IsA("BasePart") then
         return root.Position, avatar
     end
-    return nil, nil
 end
 
--- Nearest other player rig on the same court (CPU bot or the other player's _Court copy).
-local function NearestOpponent(myPos, myAvatar)
-    local best, bestName = nil, nil
+local function nearestOpponent(pos, myAvatar)
+    local best, name
     for _, obj in ipairs(Workspace:GetChildren()) do
-        if obj:IsA("Model") and obj ~= myAvatar and obj.Name ~= localPlayer.Name then
+        if obj:IsA("Model") and obj ~= myAvatar and obj.Name ~= player.Name then
             local root = obj:FindFirstChild("HumanoidRootPart")
             if root and root:IsA("BasePart") then
                 local p = root.Position
-                if math.abs(p.Y - myPos.Y) <= 8 then
-                    local dx, dz = p.X - myPos.X, p.Z - myPos.Z
+                if math.abs(p.Y - pos.Y) <= 8 then
+                    local dx, dz = p.X - pos.X, p.Z - pos.Z
                     local d = math.sqrt(dx * dx + dz * dz)
                     if not best or d < best then
-                        best, bestName = d, obj.Name
+                        best, name = d, obj.Name
                     end
                 end
             end
         end
     end
-    return best, bestName
+    return best, name
 end
 
-local function BallDistance(myPos)
+local function ballDistance(pos)
     local ball = Workspace:FindFirstChild("Ball")
     local part = ball and (ball:FindFirstChild("Skin") or ball:FindFirstChildWhichIsA("BasePart"))
-    if not part or not part:IsA("BasePart") then return nil end
+    if not part or not part:IsA("BasePart") then return end
     local p = part.Position
-    if math.abs(p.Y - myPos.Y) > 7 then return nil end
-    local dx, dz = p.X - myPos.X, p.Z - myPos.Z
+    if math.abs(p.Y - pos.Y) > 7 then return end
+    local dx, dz = p.X - pos.X, p.Z - pos.Z
     return math.sqrt(dx * dx + dz * dz)
 end
 
-local oppPrevPos, oppPrevT, oppSpeed = nil, 0, 0
+local oppPos, oppTime, oppSpeed = nil, 0, 0
 local goodSince = 0
 local defSince = 0
 
--- Animations that mean the handler is shooting, dunking, in a move, or the ball is dead.
--- Taps in these states have a 0 or 0.3x steal chance, so the script waits.
+-- animations that mean don't tap steal yet
 local BAD_TRACK = {
     "Shot", "Dunk", "Layup", "Floater", "Check", "Block", "Stance", "Backpedal",
     "Shuffle", "Slide", "Steal", "Fall", "Stumble", "Rebound", "Inbound",
@@ -214,7 +162,7 @@ local BAD_TRACK = {
     "Lose", "Emote", "Taunt", "Victory", "Defeat", "Dance", "Gather", "Pickup",
 }
 
-local function HandlerStateGood(tracks)
+local function stateGood(tracks)
     if not tracks or tracks == "" then return true end
     for token in string.gmatch(tracks, "[^+]+") do
         if not string.find(token, "Dribble", 1, true) then
@@ -226,23 +174,22 @@ local function HandlerStateGood(tracks)
     return true
 end
 
--- CPU movement speed and playing animation names (tells us if it is doing a dribble move).
-local function OpponentSnapshot(targetName)
-    local model = targetName and Workspace:FindFirstChild(targetName)
+local function watchOpponent(name)
+    local model = name and Workspace:FindFirstChild(name)
     if not model then return "" end
     local root = model:FindFirstChild("HumanoidRootPart")
     local pos = root and root:IsA("BasePart") and root.Position
     local now = os.clock()
     if pos then
-        if oppPrevPos and now > oppPrevT then
-            local dt = now - oppPrevT
+        if oppPos and now > oppTime then
+            local dt = now - oppTime
             if dt > 0.01 and dt < 0.5 then
-                local dx, dz = pos.X - oppPrevPos.X, pos.Z - oppPrevPos.Z
+                local dx, dz = pos.X - oppPos.X, pos.Z - oppPos.Z
                 oppSpeed = oppSpeed * 0.6 + (math.sqrt(dx * dx + dz * dz) / dt) * 0.4
             end
         end
-        oppPrevPos = pos
-        oppPrevT = now
+        oppPos = pos
+        oppTime = now
     end
     local tracks = ""
     local hum = model:FindFirstChild("Humanoid")
@@ -264,18 +211,17 @@ local function OpponentSnapshot(targetName)
     return tracks
 end
 
-local function ReadScores()
-    local playerGui = localPlayer:FindFirstChild("PlayerGui")
-    local hud = playerGui and playerGui:FindFirstChild("IsoHUD")
+local function readScore()
+    local gui = player:FindFirstChild("PlayerGui")
+    local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
-    if not root then return nil, nil end
+    if not root then return end
     local you, cpu
     for _, d in ipairs(root:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Name == "Main" then
-            local parentName = d.Parent and d.Parent.Name
-            if parentName == "YouScore" then
+        if d:IsA("TextLabel") and d.Name == "Main" and d.Parent then
+            if d.Parent.Name == "YouScore" then
                 you = tonumber(d.Text)
-            elseif parentName == "CpuScore" then
+            elseif d.Parent.Name == "CpuScore" then
                 cpu = tonumber(d.Text)
             end
         end
@@ -283,16 +229,16 @@ local function ReadScores()
     return you, cpu
 end
 
-local function Cleanup()
-    if connection then
-        pcall(function() connection:Disconnect() end)
-        connection = nil
+local function unload()
+    if conn then
+        pcall(function() conn:Disconnect() end)
+        conn = nil
     end
-    if window then pcall(function() window:Unload() end) end
-    env.MCP_BBallCleanup = nil
+    if win then pcall(function() win:Unload() end) end
+    env.BBallUnload = nil
 end
 
-window = Rayfield:CreateWindow({
+win = rayfield:CreateWindow({
     name = "Basketball Duels",
     subtitle = "Always Green + Auto Steal",
     theme = "ember",
@@ -300,209 +246,161 @@ window = Rayfield:CreateWindow({
     disableScriptSearch = true,
 })
 
-local tab = window:CreateTab({ name = "Shooting" })
-tab:CreateText({
+local shootTab = win:CreateTab({ name = "Shooting" })
+shootTab:CreateText({
     name = "Green Release",
-    text = "Hold Shoot like normal. The script lets go when your bar is in the green zone. A green shot goes in.",
+    text = "Hold Shoot like normal. The script lets go when your bar hits the green zone - green shots go in.",
 })
-tab:CreateToggle({
+shootTab:CreateToggle({
     name = "Always Green",
     description = "Lets go of Shoot in the green zone.",
     flag = "AlwaysGreen",
     value = true,
-    callback = function(value)
-        autoGreen = value and true or false
+    callback = function(v)
+        autoGreen = v and true or false
         released = false
-        SetStatus(autoGreen and "Waiting for a shot" or "Paused")
+        setShot(autoGreen and "Waiting for a shot" or "Paused")
     end,
 })
-statusText = tab:CreateText({
+shotState = shootTab:CreateText({
     name = "State",
-    text = InputMod and "Waiting for a shot" or "Input module not found",
+    text = input and "Waiting for a shot" or "Input module not found",
 })
 
-tab:CreateText({
+shootTab:CreateText({
     name = "Auto Steal",
-    text = "On defense, the script taps Steal for you when the ball handler is close. It waits for the steal cooldown each try.",
+    text = "On defense, the script taps Steal for you when the ball handler is close. It waits out the steal cooldown between taps.",
 })
-tab:CreateToggle({
+shootTab:CreateToggle({
     name = "Auto Steal",
     description = "Taps Steal on defense when the ball handler is close.",
     flag = "AutoSteal",
     value = true,
-    callback = function(value)
-        autoSteal = value and true or false
-        lastStealAt = 0
+    callback = function(v)
+        autoSteal = v and true or false
+        lastSteal = 0
         lastStealNote = ""
         pendingSteal = nil
-        SetStealStatus(autoSteal and "Waiting for defense" or "Paused")
+        setSteal(autoSteal and "Waiting for defense" or "Paused")
     end,
 })
-stealText = tab:CreateText({
+stealState = shootTab:CreateText({
     name = "Steal State",
     text = "Waiting for defense",
 })
 
-local helpTab = window:CreateTab({ name = "Instructions" })
+local helpTab = win:CreateTab({ name = "Instructions" })
 helpTab:CreateText({
     name = "On mobile",
-    text = "1. Run the script in your executor. The Basketball Duels window opens.\n2. Offense: hold the SHOOT button and keep holding. The script lets go when the bar is in the green zone.\n3. Defense: move close to the ball handler. The script taps STEAL for you.\n4. To do it yourself, turn Always Green or Auto Steal off in the Shooting tab.",
+    text = "Hold SHOOT and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps STEAL for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
 })
 helpTab:CreateText({
     name = "On PC",
-    text = "1. Run the script in your executor. The Basketball Duels window opens.\n2. Offense: hold Space to shoot and keep holding. The script lets go when the bar is in the green zone.\n3. Defense: move close to the ball handler. The script taps J to steal for you.\n4. To do it yourself, turn Always Green or Auto Steal off in the Shooting tab.",
+    text = "Hold Space and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps J for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
 })
 helpTab:CreateText({
     name = "Good to know",
-    text = "The script works the same on mobile and PC. If you changed your keys in the game Settings, use your new Shoot and Steal keys.",
+    text = "Same on phone and PC. If you changed your keys in Settings, use your new Shoot and Steal keys.",
 })
 
-connection = RunService.RenderStepped:Connect(function()
-    if not InputMod then return end
+conn = RunService.RenderStepped:Connect(function()
+    if not input then return end
 
-    -- Always Green: let go of Shoot when the bar is in the green zone.
+    -- green release
     if autoGreen then
-        if not meter or not meter.Parent then RefreshMeter() end
-        if meter and (not green or not green.Parent or not mark or not mark.Parent) then RefreshMeter() end
-        if meter and green and mark then
+        if not meter or not meter.Parent then refreshMeter() end
+        if meter and (not greenZone or not greenZone.Parent or not mark or not mark.Parent) then refreshMeter() end
+        if meter and greenZone and mark then
             if not meter.Visible then
                 if released then
                     released = false
-                    SetStatus("Waiting for a shot")
+                    setShot("Waiting for a shot")
                 end
-            elseif not InputMod.holding() then
+            elseif not input.holding() then
                 released = false
             elseif not released then
-                local greenLeft = green.AbsolutePosition.X
-                local greenWidth = green.AbsoluteSize.X
-                if greenWidth > 0 then
-                    local markCenter = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
-                    if markCenter >= greenLeft + greenWidth * releaseFraction then
+                local gx = greenZone.AbsolutePosition.X
+                local gw = greenZone.AbsoluteSize.X
+                if gw > 0 then
+                    local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
+                    if mx >= gx + gw * greenPoint then
                         released = true
-                        local ok = pcall(function() InputMod.touchUp("Shoot") end)
-                        if ok then
-                            env.MCP_BBallReleases = (env.MCP_BBallReleases or 0) + 1
-                        end
-                        SetStatus(ok and "Green release sent" or "Release failed")
+                        local ok = pcall(function() input.touchUp("Shoot") end)
+                        setShot(ok and "Green release sent" or "Release failed")
                     end
                 end
             end
         end
     end
 
-    -- Auto Steal: on defense, tap Steal when the ball handler is within reach.
-    if autoSteal and type(InputMod.verbs) == "table" and type(InputMod.verbs.steal) == "function" then
+    -- auto steal
+    if autoSteal and type(input.verbs) == "table" and type(input.verbs.steal) == "function" then
         local now = os.clock()
-        local defNow = IsDefense()
+        local def = onDefense()
 
-        -- Check the result of the last tap: did we get the ball without the CPU scoring?
         if pendingSteal then
-            local you, cpu = ReadScores()
-            local cpuScored = cpu and pendingSteal.cpuScore and cpu ~= pendingSteal.cpuScore
-            local youScored = you and pendingSteal.youScore and you ~= pendingSteal.youScore
+            local you, cpu = readScore()
+            local cpuScored = cpu and pendingSteal.cpu and cpu ~= pendingSteal.cpu
+            local youScored = you and pendingSteal.you and you ~= pendingSteal.you
             if cpuScored then
-                env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
-                env.MCP_BBallLastSteal = "CPU scored after tap"
-                MarkTap("C")
                 pendingSteal = nil
-            elseif youScored or (not defNow and now >= pendingSteal.at + 0.1) then
-                env.MCP_BBallStealWins = (env.MCP_BBallStealWins or 0) + 1
-                env.MCP_BBallLastSteal = "Won ball from " .. pendingSteal.target
-                MarkTap("W")
-                SetStealStatus("Steal won! Offense now")
+            elseif youScored or (not def and now >= pendingSteal.at + 0.1) then
+                setSteal("Steal won! Offense now")
                 pendingSteal = nil
             elseif now >= pendingSteal.until_ then
-                env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
-                env.MCP_BBallLastSteal = "Tap did not win the ball (" .. pendingSteal.target .. " " .. string.format("%.1f", pendingSteal.dist) .. ")"
-                MarkTap("M")
                 pendingSteal = nil
             end
         end
 
-        -- Track the ball handler (distance, speed, animations) while on defense.
-        local dist, target, ballDist, tracks
+        local dist, target, bdist, tracks
         local inReach = false
-        if defNow then
-            local myPos, myAvatar = GetAvatarPosition()
-            if myPos then
-                dist, target = NearestOpponent(myPos, myAvatar)
-                ballDist = BallDistance(myPos)
-                if target then
-                    tracks = OpponentSnapshot(target)
-                end
+        if def then
+            local pos, avatar = getPosition()
+            if pos then
+                dist, target = nearestOpponent(pos, avatar)
+                bdist = ballDistance(pos)
+                if target then tracks = watchOpponent(target) end
             end
-            inReach = (dist ~= nil) and (dist <= stealRange) and (ballDist ~= nil) and (ballDist <= 3.8) and HandlerStateGood(tracks)
+            inReach = dist ~= nil and dist <= stealRange and bdist ~= nil and bdist <= 3.8 and stateGood(tracks)
             if not inReach then goodSince = 0 end
         else
             defSince = 0
             goodSince = 0
         end
-        if defNow and defSince == 0 then
+        if def and defSince == 0 then
             defSince = now
         end
 
-        if now - lastStealAt >= stealCooldown then
-            if defNow then
-                -- The game protects the ball for a short time when a player first gets it.
-                local settled = (now - defSince) >= 0.4
+        if now - lastSteal >= stealCooldown then
+            if def then
+                local settled = now - defSince >= 0.4
                 if inReach and settled then
-                    -- The steal chance is highest when the handler is close (within 2.9 studs),
-                    -- slow (< 3 studs/s), or the ball is in close reach. If none of that
-                    -- happens for 0.8 s, tap anyway.
                     local close = dist <= 2.9
                     local slow = oppSpeed < 3.5
                     if goodSince == 0 then goodSince = now end
-                    if close or slow or (now - goodSince >= 0.8) then
-                        local reason = close and "K" or (slow and "S" or "T")
-                        if pendingSteal then
-                            env.MCP_BBallStealMisses = (env.MCP_BBallStealMisses or 0) + 1
-                            MarkTap("M")
-                            pendingSteal = nil
-                        end
-                        lastStealAt = now
+                    if close or slow or now - goodSince >= 0.8 then
+                        if pendingSteal then pendingSteal = nil end
+                        lastSteal = now
                         goodSince = 0
-                        local ok = pcall(function() InputMod.verbs.steal() end)
-                        if ok then
-                            env.MCP_BBallSteals = (env.MCP_BBallSteals or 0) + 1
-                        end
-                        local you, cpu = ReadScores()
-                        pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpuScore = cpu, youScore = you }
-                        local tag = string.format("%s %.1f/%.1f s%.0f %s", reason, dist, ballDist or -1, oppSpeed, string.sub(tracks or "", 1, 24))
-                        if ok then LogTap(tag) end
-                        SetStealStatus(ok and ("Steal tapped: " .. target .. " " .. string.format("%.1f", dist)) or "Steal failed")
+                        local ok = pcall(function() input.verbs.steal() end)
+                        local you, cpu = readScore()
+                        pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpu = cpu, you = you }
+                        setSteal(ok and ("Steal tapped: " .. target .. " " .. string.format("%.1f", dist)) or "Steal failed")
                     else
-                        SetStealStatus("Defense: waiting for a better moment")
+                        setSteal("Defense: waiting for a better moment")
                     end
                 elseif inReach then
-                    SetStealStatus("Defense: ball is protected, wait")
+                    setSteal("Defense: ball is protected, wait")
                 else
-                    SetStealStatus(HandlerStateGood(tracks) and "Defense: no ball handler in reach" or "Defense: waiting for a good moment")
+                    setSteal(stateGood(tracks) and "Defense: no ball handler in reach" or "Defense: waiting for a good moment")
                 end
             else
-                SetStealStatus("Waiting for defense")
+                setSteal("Waiting for defense")
             end
         end
     end
 end)
 
-env.MCP_BBallReleases = 0
-env.MCP_BBallSteals = 0
-env.MCP_BBallStealWins = 0
-env.MCP_BBallStealMisses = 0
-env.MCP_BBallStealLog = ""
-env.MCP_BBallTapData = {}
-env.MCP_BBallCleanup = Cleanup
-env.MCP_BBallAutoGreen = function(on)
-    autoGreen = on and true or false
-    released = false
-    return autoGreen
-end
-env.MCP_BBallAutoSteal = function(on)
-    autoSteal = on and true or false
-    lastStealAt = 0
-    pendingSteal = nil
-    return autoSteal
-end
-SetStatus(InputMod and "Waiting for a shot" or "Input module not found")
-SetStealStatus(autoSteal and "Waiting for defense" or "Paused")
-return "started"
+env.BBallUnload = unload
+setShot(input and "Waiting for a shot" or "Input module not found")
+setSteal(autoSteal and "Waiting for defense" or "Paused")
