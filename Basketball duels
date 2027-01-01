@@ -10,7 +10,10 @@ if env.BBallUnload then pcall(env.BBallUnload) end
 local ok, input = pcall(function()
     return require(ReplicatedStorage.Iso.Input)
 end)
-if not ok then input = nil end
+if not ok then
+    warn("Basketball Duels: input module not found")
+    return
+end
 
 local loaded, rayfield = pcall(function()
     return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
@@ -26,9 +29,6 @@ local greenPoint = 0.5
 local stealRange = 3.4
 local stealCooldown = 0.8
 local lastSteal = 0
-local lastStealText = ""
-local pendingSteal
-local shotText, stealText
 local connection, window
 local released = false
 local meter, greenZone, mark
@@ -37,16 +37,6 @@ local defenseSince = 0
 local goodSince = 0
 
 -- UI setup
-local function setShotText(text)
-    pcall(function() shotText:Set(text) end)
-end
-
-local function setStealText(text)
-    if text == lastStealText then return end
-    lastStealText = text
-    pcall(function() stealText:Set(text) end)
-end
-
 window = rayfield:CreateWindow({
     name = "Basketball Duels",
     subtitle = "Always Green + Auto Steal",
@@ -55,12 +45,12 @@ window = rayfield:CreateWindow({
     disableScriptSearch = true,
 })
 
-local shootTab = window:CreateTab({ name = "Shooting" })
-shootTab:CreateText({
-    name = "Green Release",
-    text = "Hold Shoot like normal. It lets go when your bar hits the green zone - green shots go in.",
+local mainTab = window:CreateTab({ name = "Main" })
+mainTab:CreateText({
+    name = "How to use",
+    text = "Hold SHOOT (Space on PC) and keep holding. It lets go when your bar hits the green.\nOn defense, get close to the ball handler. It taps STEAL (J on PC) for you.\nTurn a toggle off to do it yourself.",
 })
-shootTab:CreateToggle({
+mainTab:CreateToggle({
     name = "Always Green",
     description = "Lets go of Shoot in the green zone.",
     flag = "AlwaysGreen",
@@ -70,16 +60,7 @@ shootTab:CreateToggle({
         released = false
     end,
 })
-shotText = shootTab:CreateText({
-    name = "State",
-    text = input and "Waiting for shot" or "Input not found",
-})
-
-shootTab:CreateText({
-    name = "Auto Steal",
-    text = "On defense, it taps Steal for you when the ball handler is close. Waits out the steal cooldown between taps.",
-})
-shootTab:CreateToggle({
+mainTab:CreateToggle({
     name = "Auto Steal",
     description = "Taps Steal on defense when the ball handler is close.",
     flag = "AutoSteal",
@@ -87,27 +68,7 @@ shootTab:CreateToggle({
     callback = function(value)
         autoSteal = value
         lastSteal = 0
-        lastStealText = ""
-        pendingSteal = nil
     end,
-})
-stealText = shootTab:CreateText({
-    name = "Steal State",
-    text = "Waiting for defense",
-})
-
-local helpTab = window:CreateTab({ name = "Instructions" })
-helpTab:CreateText({
-    name = "On mobile",
-    text = "Hold SHOOT and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps STEAL for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
-})
-helpTab:CreateText({
-    name = "On PC",
-    text = "Hold Space and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps J for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
-})
-helpTab:CreateText({
-    name = "Good to know",
-    text = "Same on phone and PC. If you changed your keys in Settings, use your new Shoot and Steal keys.",
 })
 
 -- Input handling
@@ -249,27 +210,7 @@ local function getOpponentTracks(name)
     return tracks
 end
 
-local function readScore()
-    local gui = player:FindFirstChild("PlayerGui")
-    local hud = gui and gui:FindFirstChild("IsoHUD")
-    local root = hud and hud:FindFirstChild("Root")
-    if not root then return end
-    local you, cpu
-    for _, descendant in ipairs(root:GetDescendants()) do
-        if descendant:IsA("TextLabel") and descendant.Name == "Main" and descendant.Parent then
-            if descendant.Parent.Name == "YouScore" then
-                you = tonumber(descendant.Text)
-            elseif descendant.Parent.Name == "CpuScore" then
-                cpu = tonumber(descendant.Text)
-            end
-        end
-    end
-    return you, cpu
-end
-
 local function update()
-    if not input then return end
-
     if autoGreen then
         if not meter or not meter.Parent or not greenZone or not greenZone.Parent or not mark or not mark.Parent then
             refreshMeter()
@@ -278,7 +219,6 @@ local function update()
             if not meter.Visible then
                 if released then
                     released = false
-                    setShotText("Waiting for shot")
                 end
             elseif not input.holding() then
                 released = false
@@ -289,9 +229,6 @@ local function update()
                     local calledOk = pcall(function() input.touchUp("Shoot") end)
                     if calledOk then
                         released = true
-                        setShotText("Green sent")
-                    else
-                        setShotText("Release failed")
                     end
                 end
             end
@@ -301,18 +238,6 @@ local function update()
     if autoSteal and input.verbs and input.verbs.steal then
         local now = os.clock()
         local defense = isDefense()
-
-        if pendingSteal then
-            local you, cpu = readScore()
-            if cpu and pendingSteal.cpu and cpu ~= pendingSteal.cpu then
-                pendingSteal = nil
-            elseif (you and pendingSteal.you and you ~= pendingSteal.you) or (not defense and now >= pendingSteal.at + 0.1) then
-                setStealText("Steal won")
-                pendingSteal = nil
-            elseif now >= pendingSteal.untilTime then
-                pendingSteal = nil
-            end
-        end
 
         local distance, target, ballDistance, tracks
         local inReach = false
@@ -334,28 +259,14 @@ local function update()
             defenseSince = now
         end
 
-        if now - lastSteal >= stealCooldown then
-            if not defense then
-                setStealText("Waiting for defense")
-            elseif not inReach then
-                setStealText(canSteal(tracks) and "No one close" or "Waiting...")
-            elseif now - defenseSince < 0.4 then
-                setStealText("Ball protected")
-            else
-                local close = distance <= 2.9
-                local slow = opponentSpeed < 3.5
-                if goodSince == 0 then goodSince = now end
-                if close or slow or now - goodSince >= 0.8 then
-                    lastSteal = now
-                    goodSince = 0
-                    pendingSteal = nil
-                    local calledOk = pcall(function() input.verbs.steal() end)
-                    local you, cpu = readScore()
-                    pendingSteal = { at = now, untilTime = now + 0.95, target = target, distance = distance, cpu = cpu, you = you }
-                    setStealText(calledOk and ("Steal tapped: " .. target) or "Steal failed")
-                else
-                    setStealText("Waiting...")
-                end
+        if now - lastSteal >= stealCooldown and defense and inReach and now - defenseSince >= 0.4 then
+            local close = distance <= 2.9
+            local slow = opponentSpeed < 3.5
+            if goodSince == 0 then goodSince = now end
+            if close or slow or now - goodSince >= 0.8 then
+                lastSteal = now
+                goodSince = 0
+                pcall(function() input.verbs.steal() end)
             end
         end
     end
