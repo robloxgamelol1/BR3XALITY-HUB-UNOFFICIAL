@@ -28,21 +28,89 @@ local stealCooldown = 0.8
 local lastSteal = 0
 local lastStealText = ""
 local pendingSteal
-local shotState, stealState
-local conn, win
+local shotText, stealText
+local connection, window
 local released = false
 local meter, greenZone, mark
+local lastOpponentPosition, lastOpponentTime, opponentSpeed = nil, 0, 0
+local defenseSince = 0
+local goodSince = 0
 
-local function setShot(text)
-    if shotState then pcall(function() shotState:Set(text) end) end
+-- UI setup
+local function setShotText(text)
+    pcall(function() shotText:Set(text) end)
 end
 
-local function setSteal(text)
+local function setStealText(text)
     if text == lastStealText then return end
     lastStealText = text
-    if stealState then pcall(function() stealState:Set(text) end) end
+    pcall(function() stealText:Set(text) end)
 end
 
+window = rayfield:CreateWindow({
+    name = "Basketball Duels",
+    subtitle = "Always Green + Auto Steal",
+    theme = "ember",
+    showName = "Basketball Duels",
+    disableScriptSearch = true,
+})
+
+local shootTab = window:CreateTab({ name = "Shooting" })
+shootTab:CreateText({
+    name = "Green Release",
+    text = "Hold Shoot like normal. It lets go when your bar hits the green zone - green shots go in.",
+})
+shootTab:CreateToggle({
+    name = "Always Green",
+    description = "Lets go of Shoot in the green zone.",
+    flag = "AlwaysGreen",
+    value = true,
+    callback = function(value)
+        autoGreen = value
+        released = false
+    end,
+})
+shotText = shootTab:CreateText({
+    name = "State",
+    text = input and "Waiting for shot" or "Input not found",
+})
+
+shootTab:CreateText({
+    name = "Auto Steal",
+    text = "On defense, it taps Steal for you when the ball handler is close. Waits out the steal cooldown between taps.",
+})
+shootTab:CreateToggle({
+    name = "Auto Steal",
+    description = "Taps Steal on defense when the ball handler is close.",
+    flag = "AutoSteal",
+    value = true,
+    callback = function(value)
+        autoSteal = value
+        lastSteal = 0
+        lastStealText = ""
+        pendingSteal = nil
+    end,
+})
+stealText = shootTab:CreateText({
+    name = "Steal State",
+    text = "Waiting for defense",
+})
+
+local helpTab = window:CreateTab({ name = "Instructions" })
+helpTab:CreateText({
+    name = "On mobile",
+    text = "Hold SHOOT and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps STEAL for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
+})
+helpTab:CreateText({
+    name = "On PC",
+    text = "Hold Space and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps J for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
+})
+helpTab:CreateText({
+    name = "Good to know",
+    text = "Same on phone and PC. If you changed your keys in Settings, use your new Shoot and Steal keys.",
+})
+
+-- Input handling
 local function refreshMeter()
     local gui = player:FindFirstChild("PlayerGui")
     local hud = gui and gui:FindFirstChild("IsoHUD")
@@ -60,7 +128,7 @@ local function refreshMeter()
     end
 end
 
-local function onDefense()
+local function isDefense()
     local gui = player:FindFirstChild("PlayerGui")
     local touch = gui and gui:FindFirstChild("IsoTouch")
     local cross
@@ -71,61 +139,57 @@ local function onDefense()
         cross = buttons and buttons:FindFirstChild("Cross")
     end
     if cross then
-        for _, d in ipairs(cross:GetDescendants()) do
-            if d:IsA("TextLabel") then
-                local t = string.upper(d.Text)
-                if t == "STEAL" then return true end
-                if t == "CROSS" then return false end
+        for _, descendant in ipairs(cross:GetDescendants()) do
+            if descendant:IsA("TextLabel") then
+                local label = string.upper(descendant.Text)
+                if label == "STEAL" then return true end
+                if label == "CROSS" then return false end
             end
         end
     end
     local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
     local controls = root and root:FindFirstChild("Controls")
-    local def = controls and controls:FindFirstChild("Defense")
-    return def ~= nil and def.Visible
+    local defense = controls and controls:FindFirstChild("Defense")
+    return defense ~= nil and defense.Visible
 end
 
-local function myRoot()
+local function getPlayerRoot()
     local court = Workspace:FindFirstChild(player.Name .. "_Court")
     if court and court:FindFirstChild("HumanoidRootPart") then
         return court.HumanoidRootPart
     end
-    local char = player.Character
-    return char and char:FindFirstChild("HumanoidRootPart")
+    local character = player.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
 end
 
-local function nearest(pos, myModel)
-    local best, name
-    for _, obj in ipairs(Workspace:GetChildren()) do
-        if obj ~= myModel and obj.Name ~= player.Name and obj:IsA("Model") then
-            local root = obj:FindFirstChild("HumanoidRootPart")
-            if root and math.abs(root.Position.Y - pos.Y) <= 8 then
-                local dx = root.Position.X - pos.X
-                local dz = root.Position.Z - pos.Z
-                local d = math.sqrt(dx * dx + dz * dz)
-                if not best or d < best then
-                    best, name = d, obj.Name
+local function nearestOpponent(position, ownModel)
+    local bestDistance, bestName
+    for _, object in ipairs(Workspace:GetChildren()) do
+        if object ~= ownModel and object.Name ~= player.Name and object:IsA("Model") then
+            local root = object:FindFirstChild("HumanoidRootPart")
+            if root and math.abs(root.Position.Y - position.Y) <= 8 then
+                local dx = root.Position.X - position.X
+                local dz = root.Position.Z - position.Z
+                local distance = math.sqrt(dx * dx + dz * dz)
+                if not bestDistance or distance < bestDistance then
+                    bestDistance, bestName = distance, object.Name
                 end
             end
         end
     end
-    return best, name
+    return bestDistance, bestName
 end
 
-local function ballDist(pos)
+local function getBallDistance(position)
     local ball = Workspace:FindFirstChild("Ball")
     local part = ball and (ball:FindFirstChild("Skin") or ball:FindFirstChildWhichIsA("BasePart"))
     if not part or not part:IsA("BasePart") then return end
-    if math.abs(part.Position.Y - pos.Y) > 7 then return end
-    local dx = part.Position.X - pos.X
-    local dz = part.Position.Z - pos.Z
+    if math.abs(part.Position.Y - position.Y) > 7 then return end
+    local dx = part.Position.X - position.X
+    local dz = part.Position.Z - position.Z
     return math.sqrt(dx * dx + dz * dz)
 end
-
-local oppPos, oppTime, oppSpeed = nil, 0, 0
-local goodSince = 0
-local defSince = 0
 
 -- steal taps fail mid-move, so skip these anims
 local BAD_TRACK = {
@@ -136,47 +200,47 @@ local BAD_TRACK = {
     "Lose", "Emote", "Taunt", "Victory", "Defeat", "Dance", "Gather", "Pickup",
 }
 
-local function okToSteal(tracks)
+local function canSteal(tracks)
     if not tracks or tracks == "" then return true end
     for token in string.gmatch(tracks, "[^+]+") do
         if not string.find(token, "Dribble", 1, true) then
-            for _, bad in ipairs(BAD_TRACK) do
-                if string.find(token, bad, 1, true) then return false end
+            for _, badTrack in ipairs(BAD_TRACK) do
+                if string.find(token, badTrack, 1, true) then return false end
             end
         end
     end
     return true
 end
 
-local function oppTracks(name)
+local function getOpponentTracks(name)
     local model = name and Workspace:FindFirstChild(name)
     if not model then return "" end
     local root = model:FindFirstChild("HumanoidRootPart")
-    local pos = root and root.Position
+    local position = root and root.Position
     local now = os.clock()
-    if pos then
-        if oppPos and now > oppTime then
-            local dt = now - oppTime
-            if dt > 0.01 and dt < 0.5 then
-                local dx = pos.X - oppPos.X
-                local dz = pos.Z - oppPos.Z
-                oppSpeed = oppSpeed * 0.6 + (math.sqrt(dx * dx + dz * dz) / dt) * 0.4
+    if position then
+        if lastOpponentPosition and now > lastOpponentTime then
+            local deltaTime = now - lastOpponentTime
+            if deltaTime > 0.01 and deltaTime < 0.5 then
+                local dx = position.X - lastOpponentPosition.X
+                local dz = position.Z - lastOpponentPosition.Z
+                opponentSpeed = opponentSpeed * 0.6 + (math.sqrt(dx * dx + dz * dz) / deltaTime) * 0.4
             end
         end
-        oppPos = pos
-        oppTime = now
+        lastOpponentPosition = position
+        lastOpponentTime = now
     end
     local tracks = ""
-    local hum = model:FindFirstChild("Humanoid")
-    local anim = hum and hum:FindFirstChild("Animator")
-    if anim then
-        local ok, list = pcall(function() return anim:GetPlayingAnimationTracks() end)
-        if ok then
-            for _, tr in ipairs(list) do
-                if tr.IsPlaying and tr.Name ~= "" then
-                    local n = string.gsub(tr.Name, "M$", "")
-                    if not string.find(tracks, n, 1, true) then
-                        tracks = (tracks == "" and n) or (tracks .. "+" .. n)
+    local humanoid = model:FindFirstChild("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChild("Animator")
+    if animator then
+        local calledOk, playing = pcall(function() return animator:GetPlayingAnimationTracks() end)
+        if calledOk then
+            for _, track in ipairs(playing) do
+                if track.IsPlaying and track.Name ~= "" then
+                    local trackName = string.gsub(track.Name, "M$", "")
+                    if not string.find(tracks, trackName, 1, true) then
+                        tracks = (tracks == "" and trackName) or (tracks .. "+" .. trackName)
                     end
                 end
             end
@@ -191,90 +255,19 @@ local function readScore()
     local root = hud and hud:FindFirstChild("Root")
     if not root then return end
     local you, cpu
-    for _, d in ipairs(root:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Name == "Main" and d.Parent then
-            if d.Parent.Name == "YouScore" then
-                you = tonumber(d.Text)
-            elseif d.Parent.Name == "CpuScore" then
-                cpu = tonumber(d.Text)
+    for _, descendant in ipairs(root:GetDescendants()) do
+        if descendant:IsA("TextLabel") and descendant.Name == "Main" and descendant.Parent then
+            if descendant.Parent.Name == "YouScore" then
+                you = tonumber(descendant.Text)
+            elseif descendant.Parent.Name == "CpuScore" then
+                cpu = tonumber(descendant.Text)
             end
         end
     end
     return you, cpu
 end
 
-local function unload()
-    if conn then pcall(function() conn:Disconnect() end) end
-    if win then pcall(function() win:Unload() end) end
-    env.BBallUnload = nil
-end
-
-win = rayfield:CreateWindow({
-    name = "Basketball Duels",
-    subtitle = "Always Green + Auto Steal",
-    theme = "ember",
-    showName = "Basketball Duels",
-    disableScriptSearch = true,
-})
-
-local shootTab = win:CreateTab({ name = "Shooting" })
-shootTab:CreateText({
-    name = "Green Release",
-    text = "Hold Shoot like normal. It lets go when your bar hits the green zone - green shots go in.",
-})
-shootTab:CreateToggle({
-    name = "Always Green",
-    description = "Lets go of Shoot in the green zone.",
-    flag = "AlwaysGreen",
-    value = true,
-    callback = function(v)
-        autoGreen = v and true or false
-        released = false
-        setShot(autoGreen and "Waiting for shot" or "Paused")
-    end,
-})
-shotState = shootTab:CreateText({
-    name = "State",
-    text = input and "Waiting for shot" or "Input not found",
-})
-
-shootTab:CreateText({
-    name = "Auto Steal",
-    text = "On defense, it taps Steal for you when the ball handler is close. Waits out the steal cooldown between taps.",
-})
-shootTab:CreateToggle({
-    name = "Auto Steal",
-    description = "Taps Steal on defense when the ball handler is close.",
-    flag = "AutoSteal",
-    value = true,
-    callback = function(v)
-        autoSteal = v and true or false
-        lastSteal = 0
-        lastStealText = ""
-        pendingSteal = nil
-        setSteal(autoSteal and "Waiting for defense" or "Paused")
-    end,
-})
-stealState = shootTab:CreateText({
-    name = "Steal State",
-    text = "Waiting for defense",
-})
-
-local helpTab = win:CreateTab({ name = "Instructions" })
-helpTab:CreateText({
-    name = "On mobile",
-    text = "Hold SHOOT and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps STEAL for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
-})
-helpTab:CreateText({
-    name = "On PC",
-    text = "Hold Space and keep holding. The script lets go when your bar hits the green.\nOn defense, get close to the ball handler - it taps J for you.\nWant to do it yourself? Turn the toggles off in the Shooting tab.",
-})
-helpTab:CreateText({
-    name = "Good to know",
-    text = "Same on phone and PC. If you changed your keys in Settings, use your new Shoot and Steal keys.",
-})
-
-local function step()
+local function update()
     if not input then return end
 
     if autoGreen then
@@ -285,93 +278,96 @@ local function step()
             if not meter.Visible then
                 if released then
                     released = false
-                    setShot("Waiting for shot")
+                    setShotText("Waiting for shot")
                 end
             elseif not input.holding() then
                 released = false
             elseif not released then
-                local gw = greenZone.AbsoluteSize.X
-                local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
-                if gw > 0 and mx >= greenZone.AbsolutePosition.X + gw * greenPoint then
-                    local ok = pcall(function() input.touchUp("Shoot") end)
-                    if ok then
+                local greenWidth = greenZone.AbsoluteSize.X
+                local markX = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
+                if greenWidth > 0 and markX >= greenZone.AbsolutePosition.X + greenWidth * greenPoint then
+                    local calledOk = pcall(function() input.touchUp("Shoot") end)
+                    if calledOk then
                         released = true
-                        setShot("Green sent")
+                        setShotText("Green sent")
                     else
-                        setShot("Release failed")
+                        setShotText("Release failed")
                     end
                 end
             end
         end
     end
 
-    if autoSteal and input.verbs and type(input.verbs.steal) == "function" then
+    if autoSteal and input.verbs and input.verbs.steal then
         local now = os.clock()
-        local def = onDefense()
+        local defense = isDefense()
 
         if pendingSteal then
             local you, cpu = readScore()
             if cpu and pendingSteal.cpu and cpu ~= pendingSteal.cpu then
                 pendingSteal = nil
-            elseif (you and pendingSteal.you and you ~= pendingSteal.you) or (not def and now >= pendingSteal.at + 0.1) then
-                setSteal("Steal won")
+            elseif (you and pendingSteal.you and you ~= pendingSteal.you) or (not defense and now >= pendingSteal.at + 0.1) then
+                setStealText("Steal won")
                 pendingSteal = nil
-            elseif now >= pendingSteal.until_ then
+            elseif now >= pendingSteal.untilTime then
                 pendingSteal = nil
             end
         end
 
-        local dist, target, bdist, tracks
+        local distance, target, ballDistance, tracks
         local inReach = false
-        if def then
-            local root = myRoot()
+        if defense then
+            local root = getPlayerRoot()
             if root then
-                dist, target = nearest(root.Position, root.Parent)
-                bdist = ballDist(root.Position)
-                if target then tracks = oppTracks(target) end
+                distance, target = nearestOpponent(root.Position, root.Parent)
+                ballDistance = getBallDistance(root.Position)
+                if target then tracks = getOpponentTracks(target) end
             end
-            inReach = dist ~= nil and dist <= stealRange and bdist ~= nil and bdist <= 3.8 and okToSteal(tracks)
+            inReach = distance ~= nil and distance <= stealRange and ballDistance ~= nil and ballDistance <= 3.8 and canSteal(tracks)
             if not inReach then goodSince = 0 end
         else
-            defSince = 0
+            defenseSince = 0
             goodSince = 0
         end
 
-        if def and defSince == 0 then
-            defSince = now
+        if defense and defenseSince == 0 then
+            defenseSince = now
         end
 
         if now - lastSteal >= stealCooldown then
-            if not def then
-                setSteal("Waiting for defense")
+            if not defense then
+                setStealText("Waiting for defense")
             elseif not inReach then
-                setSteal(okToSteal(tracks) and "No one close" or "Waiting...")
-            elseif now - defSince < 0.4 then
-                setSteal("Ball protected")
+                setStealText(canSteal(tracks) and "No one close" or "Waiting...")
+            elseif now - defenseSince < 0.4 then
+                setStealText("Ball protected")
             else
-                local close = dist <= 2.9
-                local slow = oppSpeed < 3.5
+                local close = distance <= 2.9
+                local slow = opponentSpeed < 3.5
                 if goodSince == 0 then goodSince = now end
                 if close or slow or now - goodSince >= 0.8 then
                     lastSteal = now
                     goodSince = 0
                     pendingSteal = nil
-                    local ok = pcall(function() input.verbs.steal() end)
+                    local calledOk = pcall(function() input.verbs.steal() end)
                     local you, cpu = readScore()
-                    pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpu = cpu, you = you }
-                    setSteal(ok and ("Steal tapped: " .. target) or "Steal failed")
+                    pendingSteal = { at = now, untilTime = now + 0.95, target = target, distance = distance, cpu = cpu, you = you }
+                    setStealText(calledOk and ("Steal tapped: " .. target) or "Steal failed")
                 else
-                    setSteal("Waiting...")
+                    setStealText("Waiting...")
                 end
             end
         end
     end
 end
 
-conn = RunService.RenderStepped:Connect(function()
-    pcall(step)
-end)
+connection = RunService.RenderStepped:Connect(update)
+
+-- Cleanup
+local function unload()
+    connection:Disconnect()
+    window:Unload()
+    env.BBallUnload = nil
+end
 
 env.BBallUnload = unload
-setShot(input and "Waiting for shot" or "Input not found")
-setSteal(autoSteal and "Waiting for defense" or "Paused")
