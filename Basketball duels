@@ -5,62 +5,44 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 local env = getgenv()
 
-if env.BBallUnload then pcall(env.BBallUnload) end
+if env.BBallUnload then env.BBallUnload() end
 
-local input
-local iso = ReplicatedStorage:FindFirstChild("Iso")
-local inputScript = iso and iso:FindFirstChild("Input")
-if inputScript then
-    local ok, mod = pcall(require, inputScript)
-    if ok and type(mod) == "table" and type(mod.touchUp) == "function" then
-        input = mod
-    end
-end
-
-local rayfield
-local ok, lib = pcall(function()
-    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+local ok, input = pcall(function()
+    return require(ReplicatedStorage.Iso.Input)
 end)
-if ok and type(lib) == "table" and type(lib.CreateWindow) == "function" then
-    rayfield = lib
-end
-if not rayfield then
-    warn("Basketball Duels: UI failed to load")
-    return
-end
+if not ok then input = nil end
+
+local rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
 local autoGreen = true
-local greenPoint = 0.5
 local autoSteal = true
+local greenPoint = 0.5
 local stealRange = 3.4
 local stealCooldown = 0.8
 local lastSteal = 0
-local lastStealNote = ""
+local lastStealText = ""
 local pendingSteal
-local shotState, stealState, conn, win
+local shotState, stealState
+local conn, win
 local released = false
 local meter, greenZone, mark
 
 local function setShot(text)
-    if shotState then pcall(function() shotState:Set(text) end) end
+    if shotState then shotState:Set(text) end
 end
 
 local function setSteal(text)
-    if text == lastStealNote then return end
-    lastStealNote = text
-    if stealState then pcall(function() stealState:Set(text) end) end
+    if text == lastStealText then return end
+    lastStealText = text
+    if stealState then stealState:Set(text) end
 end
 
-local function findMeter()
+local function refreshMeter()
     local gui = player:FindFirstChild("PlayerGui")
     local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
     local world = root and root:FindFirstChild("World")
-    return world and world:FindFirstChild("ShotMeter")
-end
-
-local function refreshMeter()
-    meter = findMeter()
+    meter = world and world:FindFirstChild("ShotMeter")
     greenZone, mark = nil, nil
     if meter then
         local track = meter:FindFirstChild("Track")
@@ -72,17 +54,16 @@ local function refreshMeter()
     end
 end
 
-local function crossButton()
+local function onDefense()
     local gui = player:FindFirstChild("PlayerGui")
     local touch = gui and gui:FindFirstChild("IsoTouch")
-    local root = touch and touch:FindFirstChild("Root")
-    local dock = root and root:FindFirstChild("DockR")
-    local buttons = dock and dock:FindFirstChild("Buttons")
-    return buttons and buttons:FindFirstChild("Cross")
-end
-
-local function onDefense()
-    local cross = crossButton()
+    local cross
+    if touch then
+        local root = touch:FindFirstChild("Root")
+        local dock = root and root:FindFirstChild("DockR")
+        local buttons = dock and dock:FindFirstChild("Buttons")
+        cross = buttons and buttons:FindFirstChild("Cross")
+    end
     if cross then
         for _, d in ipairs(cross:GetDescendants()) do
             if d:IsA("TextLabel") then
@@ -92,46 +73,33 @@ local function onDefense()
             end
         end
     end
-    local gui = player:FindFirstChild("PlayerGui")
     local hud = gui and gui:FindFirstChild("IsoHUD")
     local root = hud and hud:FindFirstChild("Root")
     local controls = root and root:FindFirstChild("Controls")
     local def = controls and controls:FindFirstChild("Defense")
-    return def ~= nil and def.Visible == true
+    return def ~= nil and def.Visible
 end
 
-local function getAvatar()
-    local rig = Workspace:FindFirstChild(player.Name .. "_Court")
-    if rig and rig:FindFirstChild("HumanoidRootPart") then
-        return rig
+local function myRoot()
+    local court = Workspace:FindFirstChild(player.Name .. "_Court")
+    if court and court:FindFirstChild("HumanoidRootPart") then
+        return court.HumanoidRootPart
     end
     local char = player.Character
-    if char and char:FindFirstChild("HumanoidRootPart") then
-        return char
-    end
+    return char and char:FindFirstChild("HumanoidRootPart")
 end
 
-local function getPosition()
-    local avatar = getAvatar()
-    local root = avatar and avatar:FindFirstChild("HumanoidRootPart")
-    if root and root:IsA("BasePart") then
-        return root.Position, avatar
-    end
-end
-
-local function nearestOpponent(pos, myAvatar)
+local function nearest(pos, myModel)
     local best, name
     for _, obj in ipairs(Workspace:GetChildren()) do
-        if obj:IsA("Model") and obj ~= myAvatar and obj.Name ~= player.Name then
+        if obj ~= myModel and obj.Name ~= player.Name and obj:IsA("Model") then
             local root = obj:FindFirstChild("HumanoidRootPart")
-            if root and root:IsA("BasePart") then
-                local p = root.Position
-                if math.abs(p.Y - pos.Y) <= 8 then
-                    local dx, dz = p.X - pos.X, p.Z - pos.Z
-                    local d = math.sqrt(dx * dx + dz * dz)
-                    if not best or d < best then
-                        best, name = d, obj.Name
-                    end
+            if root and math.abs(root.Position.Y - pos.Y) <= 8 then
+                local dx = root.Position.X - pos.X
+                local dz = root.Position.Z - pos.Z
+                local d = math.sqrt(dx * dx + dz * dz)
+                if not best or d < best then
+                    best, name = d, obj.Name
                 end
             end
         end
@@ -139,13 +107,13 @@ local function nearestOpponent(pos, myAvatar)
     return best, name
 end
 
-local function ballDistance(pos)
+local function ballDist(pos)
     local ball = Workspace:FindFirstChild("Ball")
     local part = ball and (ball:FindFirstChild("Skin") or ball:FindFirstChildWhichIsA("BasePart"))
     if not part or not part:IsA("BasePart") then return end
-    local p = part.Position
-    if math.abs(p.Y - pos.Y) > 7 then return end
-    local dx, dz = p.X - pos.X, p.Z - pos.Z
+    if math.abs(part.Position.Y - pos.Y) > 7 then return end
+    local dx = part.Position.X - pos.X
+    local dz = part.Position.Z - pos.Z
     return math.sqrt(dx * dx + dz * dz)
 end
 
@@ -153,7 +121,7 @@ local oppPos, oppTime, oppSpeed = nil, 0, 0
 local goodSince = 0
 local defSince = 0
 
--- animations that mean don't tap steal yet
+-- steal taps fail mid-move, so skip these anims
 local BAD_TRACK = {
     "Shot", "Dunk", "Layup", "Floater", "Check", "Block", "Stance", "Backpedal",
     "Shuffle", "Slide", "Steal", "Fall", "Stumble", "Rebound", "Inbound",
@@ -162,7 +130,7 @@ local BAD_TRACK = {
     "Lose", "Emote", "Taunt", "Victory", "Defeat", "Dance", "Gather", "Pickup",
 }
 
-local function stateGood(tracks)
+local function okToSteal(tracks)
     if not tracks or tracks == "" then return true end
     for token in string.gmatch(tracks, "[^+]+") do
         if not string.find(token, "Dribble", 1, true) then
@@ -174,17 +142,18 @@ local function stateGood(tracks)
     return true
 end
 
-local function watchOpponent(name)
+local function oppTracks(name)
     local model = name and Workspace:FindFirstChild(name)
     if not model then return "" end
     local root = model:FindFirstChild("HumanoidRootPart")
-    local pos = root and root:IsA("BasePart") and root.Position
+    local pos = root and root.Position
     local now = os.clock()
     if pos then
         if oppPos and now > oppTime then
             local dt = now - oppTime
             if dt > 0.01 and dt < 0.5 then
-                local dx, dz = pos.X - oppPos.X, pos.Z - oppPos.Z
+                local dx = pos.X - oppPos.X
+                local dz = pos.Z - oppPos.Z
                 oppSpeed = oppSpeed * 0.6 + (math.sqrt(dx * dx + dz * dz) / dt) * 0.4
             end
         end
@@ -196,10 +165,9 @@ local function watchOpponent(name)
     local anim = hum and hum:FindFirstChild("Animator")
     if anim then
         local ok, list = pcall(function() return anim:GetPlayingAnimationTracks() end)
-        if ok and type(list) == "table" then
+        if ok then
             for _, tr in ipairs(list) do
-                local ok2, playing = pcall(function() return tr.IsPlaying end)
-                if ok2 and playing and tr.Name ~= "" then
+                if tr.IsPlaying and tr.Name ~= "" then
                     local n = string.gsub(tr.Name, "M$", "")
                     if not string.find(tracks, n, 1, true) then
                         tracks = (tracks == "" and n) or (tracks .. "+" .. n)
@@ -230,11 +198,8 @@ local function readScore()
 end
 
 local function unload()
-    if conn then
-        pcall(function() conn:Disconnect() end)
-        conn = nil
-    end
-    if win then pcall(function() win:Unload() end) end
+    if conn then conn:Disconnect() end
+    if win then win:Unload() end
     env.BBallUnload = nil
 end
 
@@ -259,12 +224,12 @@ shootTab:CreateToggle({
     callback = function(v)
         autoGreen = v and true or false
         released = false
-        setShot(autoGreen and "Waiting for a shot" or "Paused")
+        setShot(autoGreen and "Waiting for shot" or "Paused")
     end,
 })
 shotState = shootTab:CreateText({
     name = "State",
-    text = input and "Waiting for a shot" or "Input module not found",
+    text = input and "Waiting for shot" or "Input not found",
 })
 
 shootTab:CreateText({
@@ -279,7 +244,7 @@ shootTab:CreateToggle({
     callback = function(v)
         autoSteal = v and true or false
         lastSteal = 0
-        lastStealNote = ""
+        lastStealText = ""
         pendingSteal = nil
         setSteal(autoSteal and "Waiting for defense" or "Paused")
     end,
@@ -306,46 +271,40 @@ helpTab:CreateText({
 conn = RunService.RenderStepped:Connect(function()
     if not input then return end
 
-    -- green release
     if autoGreen then
-        if not meter or not meter.Parent then refreshMeter() end
-        if meter and (not greenZone or not greenZone.Parent or not mark or not mark.Parent) then refreshMeter() end
+        if not meter or not meter.Parent or not greenZone or not greenZone.Parent or not mark or not mark.Parent then
+            refreshMeter()
+        end
         if meter and greenZone and mark then
             if not meter.Visible then
                 if released then
                     released = false
-                    setShot("Waiting for a shot")
+                    setShot("Waiting for shot")
                 end
             elseif not input.holding() then
                 released = false
             elseif not released then
-                local gx = greenZone.AbsolutePosition.X
                 local gw = greenZone.AbsoluteSize.X
-                if gw > 0 then
-                    local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
-                    if mx >= gx + gw * greenPoint then
-                        released = true
-                        local ok = pcall(function() input.touchUp("Shoot") end)
-                        setShot(ok and "Green release sent" or "Release failed")
-                    end
+                local mx = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
+                if gw > 0 and mx >= greenZone.AbsolutePosition.X + gw * greenPoint then
+                    released = true
+                    input.touchUp("Shoot")
+                    setShot("Green sent")
                 end
             end
         end
     end
 
-    -- auto steal
-    if autoSteal and type(input.verbs) == "table" and type(input.verbs.steal) == "function" then
+    if autoSteal and input.verbs and input.verbs.steal then
         local now = os.clock()
         local def = onDefense()
 
         if pendingSteal then
             local you, cpu = readScore()
-            local cpuScored = cpu and pendingSteal.cpu and cpu ~= pendingSteal.cpu
-            local youScored = you and pendingSteal.you and you ~= pendingSteal.you
-            if cpuScored then
+            if cpu and pendingSteal.cpu and cpu ~= pendingSteal.cpu then
                 pendingSteal = nil
-            elseif youScored or (not def and now >= pendingSteal.at + 0.1) then
-                setSteal("Steal won! Offense now")
+            elseif (you and pendingSteal.you and you ~= pendingSteal.you) or (not def and now >= pendingSteal.at + 0.1) then
+                setSteal("Steal won")
                 pendingSteal = nil
             elseif now >= pendingSteal.until_ then
                 pendingSteal = nil
@@ -355,52 +314,50 @@ conn = RunService.RenderStepped:Connect(function()
         local dist, target, bdist, tracks
         local inReach = false
         if def then
-            local pos, avatar = getPosition()
-            if pos then
-                dist, target = nearestOpponent(pos, avatar)
-                bdist = ballDistance(pos)
-                if target then tracks = watchOpponent(target) end
+            local root = myRoot()
+            if root then
+                dist, target = nearest(root.Position, root.Parent)
+                bdist = ballDist(root.Position)
+                if target then tracks = oppTracks(target) end
             end
-            inReach = dist ~= nil and dist <= stealRange and bdist ~= nil and bdist <= 3.8 and stateGood(tracks)
+            inReach = dist ~= nil and dist <= stealRange and bdist ~= nil and bdist <= 3.8 and okToSteal(tracks)
             if not inReach then goodSince = 0 end
         else
             defSince = 0
             goodSince = 0
         end
+
         if def and defSince == 0 then
             defSince = now
         end
 
         if now - lastSteal >= stealCooldown then
-            if def then
-                local settled = now - defSince >= 0.4
-                if inReach and settled then
-                    local close = dist <= 2.9
-                    local slow = oppSpeed < 3.5
-                    if goodSince == 0 then goodSince = now end
-                    if close or slow or now - goodSince >= 0.8 then
-                        if pendingSteal then pendingSteal = nil end
-                        lastSteal = now
-                        goodSince = 0
-                        local ok = pcall(function() input.verbs.steal() end)
-                        local you, cpu = readScore()
-                        pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpu = cpu, you = you }
-                        setSteal(ok and ("Steal tapped: " .. target .. " " .. string.format("%.1f", dist)) or "Steal failed")
-                    else
-                        setSteal("Defense: waiting for a better moment")
-                    end
-                elseif inReach then
-                    setSteal("Defense: ball is protected, wait")
-                else
-                    setSteal(stateGood(tracks) and "Defense: no ball handler in reach" or "Defense: waiting for a good moment")
-                end
-            else
+            if not def then
                 setSteal("Waiting for defense")
+            elseif not inReach then
+                setSteal(okToSteal(tracks) and "No one close" or "Waiting...")
+            elseif now - defSince < 0.4 then
+                setSteal("Ball protected")
+            else
+                local close = dist <= 2.9
+                local slow = oppSpeed < 3.5
+                if goodSince == 0 then goodSince = now end
+                if close or slow or now - goodSince >= 0.8 then
+                    lastSteal = now
+                    goodSince = 0
+                    pendingSteal = nil
+                    input.verbs.steal()
+                    local you, cpu = readScore()
+                    pendingSteal = { at = now, until_ = now + 0.95, target = target, dist = dist, cpu = cpu, you = you }
+                    setSteal("Steal tapped: " .. target)
+                else
+                    setSteal("Waiting...")
+                end
             end
         end
     end
 end)
 
 env.BBallUnload = unload
-setShot(input and "Waiting for a shot" or "Input module not found")
+setShot(input and "Waiting for shot" or "Input not found")
 setSteal(autoSteal and "Waiting for defense" or "Paused")
