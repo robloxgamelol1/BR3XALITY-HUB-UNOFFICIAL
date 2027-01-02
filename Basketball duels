@@ -26,12 +26,15 @@ end
 local autoGreen = true
 local autoSteal = true
 local greenPoint = 0.5
+local greenLookAhead = 0.03
+local releaseCooldown = 0.12
 local stealRange = 3.4
 local stealCooldown = 0.8
 local lastSteal = 0
+local lastRelease = 0
 local connection, window
-local released = false
 local meter, greenZone, mark
+local lastMarkX, lastMarkTime, markSpeed = nil, 0, 0
 local lastOpponentPosition, lastOpponentTime, opponentSpeed = nil, 0, 0
 local defenseSince = 0
 local goodSince = 0
@@ -57,7 +60,7 @@ mainTab:CreateToggle({
     value = true,
     callback = function(value)
         autoGreen = value
-        released = false
+        lastRelease = 0
     end,
 })
 mainTab:CreateToggle({
@@ -214,23 +217,50 @@ local function update()
     if autoGreen then
         if not meter or not meter.Parent or not greenZone or not greenZone.Parent or not mark or not mark.Parent then
             refreshMeter()
+            lastMarkX = nil
+            markSpeed = 0
         end
         if meter and greenZone and mark then
-            if not meter.Visible then
-                if released then
-                    released = false
-                end
-            elseif not input.holding() then
-                released = false
-            elseif not released then
-                local greenWidth = greenZone.AbsoluteSize.X
-                local markX = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
-                if greenWidth > 0 and markX >= greenZone.AbsolutePosition.X + greenWidth * greenPoint then
-                    local calledOk = pcall(function() input.touchUp("Shoot") end)
-                    if calledOk then
-                        released = true
+            local now = os.clock()
+            local markX = mark.AbsolutePosition.X + mark.AbsoluteSize.X * 0.5
+            local greenWidth = greenZone.AbsoluteSize.X
+
+            -- on PC, holding() can miss the key press, so a moving bar also counts as a shot
+            local holding = false
+            local holdingOk, held = pcall(function() return input.holding() end)
+            if holdingOk and held then
+                holding = true
+            end
+
+            local moving = false
+            if lastMarkX then
+                local deltaTime = now - lastMarkTime
+                local deltaX = markX - lastMarkX
+                if deltaTime > 0 then
+                    if deltaX > 0.05 then
+                        moving = true
+                        local speed = deltaX / deltaTime
+                        markSpeed = markSpeed == 0 and speed or (markSpeed * 0.5 + speed * 0.5)
+                    elseif deltaX < -0.05 then
+                        markSpeed = 0
                     end
                 end
+            end
+            lastMarkX, lastMarkTime = markX, now
+
+            if meter.Visible and (holding or moving) then
+                if greenWidth > 0 and (lastRelease == 0 or moving) then
+                    local targetX = greenZone.AbsolutePosition.X + greenWidth * greenPoint
+                    local predictedX = markX + markSpeed * greenLookAhead
+                    if predictedX >= targetX and now - lastRelease >= releaseCooldown then
+                        local calledOk = pcall(function() input.touchUp("Shoot") end)
+                        if calledOk then
+                            lastRelease = now
+                        end
+                    end
+                end
+            else
+                markSpeed = 0
             end
         end
     end
