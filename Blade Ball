@@ -1,0 +1,146 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local player = Players.LocalPlayer
+local env = getgenv()
+
+if env.BladeBallUnload then pcall(env.BladeBallUnload) end
+
+local loaded, rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+if not loaded or not rayfield then
+    warn("Blade Ball: failed to load the UI")
+    return
+end
+
+local autoParry = true
+local range = 14
+local baseThreshold = 0.2
+local minThreshold = 0.08
+local parryCooldown = 0.35
+local lastParry = 0
+local connection, window
+local balls, remotes
+local highlightedAt = 0
+
+-- UI setup
+window = rayfield:CreateWindow({
+    name = "Blade Ball",
+    subtitle = "Auto Parry",
+    theme = "ember",
+    showName = "Blade Ball",
+    disableScriptSearch = true,
+})
+
+local mainTab = window:CreateTab({ name = "Main" })
+mainTab:CreateText({
+    name = "How to use",
+    text = "Turn it on and play. When the ball targets you, it taps BLOCK (F or click on PC) right before the ball reaches you.\nYou still move and aim yourself. Turn the toggle off to block by hand.",
+})
+mainTab:CreateToggle({
+    name = "Auto Parry",
+    description = "Blocks the ball when it comes at you.",
+    flag = "AutoParry",
+    value = true,
+    callback = function(value)
+        autoParry = value
+        lastParry = 0
+    end,
+})
+mainTab:CreateSlider({
+    name = "Parry range",
+    description = "Try a lower value if blocks come too early, or a higher value if they come too late.",
+    flag = "ParryRange",
+    range = { 5, 30 },
+    increment = 1,
+    suffix = " studs",
+    value = 14,
+    callback = function(value)
+        range = value
+    end,
+})
+
+local function refreshRefs()
+    balls = Workspace:FindFirstChild("Balls")
+    local storage = ReplicatedStorage:FindFirstChild("Remotes")
+    remotes = storage and storage:FindFirstChild("ParryButtonPress")
+end
+
+local function getCharacter()
+    local character = player.Character
+    if character and character:FindFirstChild("HumanoidRootPart") then
+        return character
+    end
+end
+
+local function isTargeted(character)
+    local highlight = character:FindFirstChild("Highlight")
+    if highlight then
+        highlightedAt = os.clock()
+        return true
+    end
+    return os.clock() - highlightedAt <= 0.3
+end
+
+local function getRealBall()
+    if not balls or not balls.Parent then refreshRefs() end
+    if not balls then return end
+    for _, ball in ipairs(balls:GetChildren()) do
+        if ball:IsA("BasePart") and ball:GetAttribute("realBall") == true then
+            return ball
+        end
+    end
+end
+
+local function pressParry()
+    if remotes and remotes.Parent then
+        local ok = pcall(function() remotes:FireServer() end)
+        if ok then return end
+    end
+    local virtualInput = game:GetService("VirtualInputManager")
+    pcall(function()
+        virtualInput:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+        task.delay(0.03, function()
+            virtualInput:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+        end)
+    end)
+end
+
+-- parry opens a short shield, so a block that misses puts it on cooldown
+local function update()
+    if not autoParry then return end
+    local character = getCharacter()
+    if not character or not isTargeted(character) then return end
+    local ball = getRealBall()
+    if not ball then return end
+
+    local root = character.HumanoidRootPart
+    local offset = root.Position - ball.Position
+    local distance = offset.Magnitude
+    local velocity = ball.Velocity
+    local speed = velocity.Magnitude
+    if distance > range or speed < 20 then return end
+
+    local closingSpeed = velocity:Dot(offset) / distance
+    if closingSpeed <= 0 then return end
+
+    local timeToHit = (distance - 2) / closingSpeed
+    local threshold = math.clamp(baseThreshold - (speed - 40) * 0.05, minThreshold, baseThreshold)
+    if timeToHit <= threshold and os.clock() - lastParry >= parryCooldown then
+        lastParry = os.clock()
+        pressParry()
+    end
+end
+
+connection = RunService.PreSimulation:Connect(update)
+
+-- Cleanup
+local function unload()
+    connection:Disconnect()
+    window:Unload()
+    env.BladeBallUnload = nil
+end
+
+env.BladeBallUnload = unload
